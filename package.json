@@ -1,9 +1,9 @@
 {
   "name": "dsh-gequhai-music",
   "version": "1.1.0",
-  "description": "从 gequhai.com（歌曲海）批量下载 MP3/AAC 音频到本地，已规避 kuwo.cn CDN 防盗链 403 踩坑；附波形校验防假版",
+  "description": "从 gequhai.com（歌曲海）批量下载 MP3/AAC 音频到本地，已规避 kuwo.cn CDN 防盗链 403 踩坑；1.1.0 起附 tools/ 严格找版：按已核实清单审计错版 + 重下正版",
   "main": "lib/download_music.sh",
   "author": "dsh-user",
   "license": "MIT",
-  "keywords": ["gequhai", "音乐下载", "mp3", "防盗链绕过", "kuwo", "dsh-go-skill", "波形校验"]
+  "keywords": ["gequhai", "音乐下载", "mp3", "防盗链绕过", "kuwo", "dsh-go-skill", "严格校验", "错版修复", "时长校验"]
 }
