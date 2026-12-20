@@ -6,6 +6,10 @@
 - **波形校验防假版**（`lib/verify_recording.py`）：与官方参考做 FFT 互相关，识破「带官方标签的假版」
 - **严格找版**（`tools/`）：按已核实清单审计错版 + 重下正版
 
+两条渠道（1.3.0 新增）：
+- **主渠道 歌曲海**：`lib/download_music.sh` / `lib/batch_download.sh`（kuwo.cn CDN 防盗链绕过）
+- **备用渠道 B 站**：`lib/bilibili_fetch.sh` —— 歌曲海无音源（code=430）/未收录、或用户点名 B 站时用
+
 ## 核心原理
 
 1. `web_fetch` / `curl` 访问 `https://www.gequhai.com/search?keyword=<歌名>` → 获取第一条 `/play/<ID>` 播放页
@@ -76,6 +80,21 @@ Range: bytes=0-
 
 如 `Watch Me Woke`、`Come Round Me` 在站内多次搜索（含 `Explicit`/`Remix`/`Live`/`Clean`/`Radio` 及拼写变体 `Come Around Me`）均无结果，无法下载。
 
+### 坑 8：本机（DSH 手机 Ubuntu/proot）依赖不预装
+
+`ffmpeg`、`curl` 都不预装，numpy 也要 `pip install`。缺 curl 时 `verify_recording.py` 直接 `FileNotFoundError: 'curl'`，`lib/*.sh` 全部失效。
+
+**避坑**：先 `apt-get install -y ffmpeg curl`，再 `pip install numpy`。yt-dlp 是 python 模块，用 `python3 -m yt_dlp`（PATH 里没有 yt-dlp 命令）。
+
+### 坑 9：`while read` 循环里的 ffmpeg / yt-dlp 会吞 stdin，清单行被吃
+
+批量处理清单时只有开头几首被处理，中途读到的「文件名」变成残片（如 `mp3`）。2026-12-20 实测：9 首的清单只跑了 2 首。
+
+**避坑（必守）**：
+- ffmpeg 一律加 `-nostdin`；yt-dlp 等命令一律 `</dev/null`
+- 清单用 fd 3 读：`while IFS=$'\t' read -r a b c <&3; do ... done 3< manifest.tsv`
+- 跑完核对「成功数 == 清单行数」，少了逐条查日志
+
 ## 为什么「按歌名下载」容易下错版（2026-12-18 实测总结）
 
 聚合站（歌曲海/酷我这类）里**同一首歌名往往有多个上传**：官方页、翻唱、AI 生成版、不同母带、剪辑版、加速/减速版，全在同一个搜索结果里。常见翻车流程是「按歌名+歌手搜 → 取第一个通过检查的 → 下载」，而时长校验用**百分比容差**（±5%~18%），几秒的差距根本拦不住。
@@ -108,7 +127,10 @@ Range: bytes=0-
    - 标题主体一致、歌手命中、清单给了专辑时专辑必须相关
    - 衍生版本标记一律拒收：翻唱/cover/翻奏/伴奏/纯音乐/Remix/DJ版/Live/现场/加速/减速/变速/Sped up/Nightcore/Instrumental/Karaoke/Mashup…
    - 与旧文件 **md5 对比**：完全相同说明源里没有新版本，别假装换成功了
+   - **音量检测**：`ffmpeg -i 文件 -af volumedetect` 的 mean_volume 不能是静音（正常歌曲约 -8 ~ -16 dB）。时长对但静音/坏掉的文件靠这步拦。
 6. **旧文件先备份**，全部候选失败就还原，宁可暂时缺着也不留错版。
+   - 旧文件移动到带日期的备份目录 `music_replaced_backup_YYYYMMDD/`；确认是假版/错版的加 `假版-` 前缀隔离（与库内 `重复-` 标记同一惯例），是否删除由用户决定。
+   - 替换后播放器若仍显示旧信息，提醒用户重新扫描音乐库。
 
 时长都对上但仍怀疑是假版（B 类）时，上**波形校验**做最终裁定——这是唯一能识破「标签时长全对的假版」的手段。
 
@@ -151,6 +173,19 @@ Range: bytes=0-
 - 同一官方录音不同编码/码率：互相关 0.98~1.00；AI 版/不同录音 <0.3。
 - 依赖：python3 + numpy + ffmpeg。
 
+### 低分不一定是假版：参考选错 / 版本差异（2026-12-20 实测）
+
+互相关 <0.40 判「非官方录音」之前，先排除两种情况：
+
+1. **参考本身选错了**（工具自动匹配的坑）：
+   - 翻唱标题里带原歌手名（如 `前前前世 (movie ver.)(オリジナルアーティスト:RADWIMPS)/Uta-Cha-Oh`）能骗过歌手校验——校验拿 `artistName+trackName` 一起匹配，标题里的原歌手名会误命中；
+   - 繁简未归一：日区官方条目常是繁体（`永不失聯的愛`），与简体歌名匹配失败，会掉到网易云兜底拿到 (Live) 版；
+   - 跨语言曲名：官方 US 店叫 `Zenzenzense - Movie Ver.`（专辑 `Your Name.`），中文歌名/专辑名匹配不上。
+   - **对策**：低分时先人工到 iTunes 三店核对条目（歌手名 + 专辑 + 时长），拿正确条目的 previewUrl 手动复验，别直接判假。
+2. **同曲不同版本/混音**：`Take It All In - Russ` 与歌曲海(酷我源)文件原始波形互相关仅 0.32，但 **RMS 节奏包络互相关 0.991**——同一首歌、同一节奏结构，差异在混音/母带（疑似 explicit/clean 或不同母带处理）。
+   - **判别技巧**：节奏包络（11kHz 单声道分帧 RMS 互相关）高 + 原始波形低 = 同曲不同版本，不是假歌；两者都低才是不同歌。
+   - 这类情况交给人耳/用户确认，不要机械按 <0.40 判假。
+
 ## 平台行为速查（2026-12-18 实测）
 
 | 平台/接口 | 行为 |
@@ -167,6 +202,39 @@ Range: bytes=0-
 | 酷狗 mobilecdn | https 证书 hostname mismatch，改 `http://` 或 `curl -k` 可用；大厂歌 playInfo 要付费 |
 | QQ 音乐搜索 | `c.y.qq.com/soso/fcgi-bin/client_search_cp?format=json` 免登录可搜；取音源需 vkey 流程，VIP 歌拿不到 |
 | iTunes 搜索/试听 | 官方 30s 参考音源（US/JP/CN），约 20 次/分钟限流；波形校验用 |
+| B 站音频 | 可用备用渠道；`python3 -m yt_dlp -f bestaudio` 拿约 192k m4a（免费档上限）；1080P 高码率需大会员，音频不受影响 |
+| B 站搜索 | `bilisearch6:关键词`；纯英文歌名经常搜空 → 加 官方/中字/歌词/Hi-Res 等中文修饰词；官方账号（索尼音乐中国等）与高播放量 Hi-Res 频道最可靠 |
+| YouTube / Google / Deezer | 被墙（connection reset / unreachable），不要试 |
+
+## B 站备用渠道（2026-12-20 实测可用）
+
+什么时候用：歌曲海 `code=430` 无音源、坑 7 未收录、或用户点名 B 站。
+
+### 选源（按优先级）
+
+1. **官方账号**：索尼音乐中国等厂牌号、艺人/厂牌官方号（标题带【官方】的 MV 等）
+2. **高播放量可信频道**：Hi-Res/无损音频频道（如 JLRS 系列，几十万至几百万播放）
+3. **MV / 歌词版**：选时长与官方一致的
+
+搜索技巧：
+
+- 纯英文歌名经常搜空：加中文修饰词——官方 / 中字 / 歌词 / Hi-Res / 无损 / 歌手中文译名；用 `bilisearch6:关键词`
+- 搜不到换「歌名+歌手」「歌名 中字」「歌手 歌名 hi-res」等多种组合，别在一两个空结果上放弃
+- 除用户特别要求，**排除**翻唱 / 现场 / 伴奏 / slowed / sped-up / 钢琴改编等版本，只要原版录音室或官方 MV
+- 多候选时用官方时长或库内对账表（`音乐清单对账明细.csv` 清单时长）核对
+
+### 下载与校验
+
+```bash
+# 时长硬校验(差≤3s) + 320k mp3 转码 + 写标签 + 解码/音量检测, 不过不入库存文件
+bash lib/bilibili_fetch.sh "https://www.bilibili.com/video/av82156553" "Coming Down - KIDDO" 167 "KIDDO/GASHI" "Coming Down"
+```
+
+下载后仍按「正确找版方法」做硬校验，必要时上 `lib/verify_recording.py` 波形校验做最终裁定。
+
+### 实测（2026-12-20）
+
+重下 9 首（1000x / Coming Down / Dangerously / Take It All In / Lemon / 我知道你都知道 / 前前前世 / Rumors / 永不失联的爱）：时长与官方差全部 ≤3s，解码/音量全过。波形校验（iTunes 官方参考）：8 首官方录音（互相关 0.86~0.998），其中 前前前世/永不失联的爱 需人工纠正参考（见「波形校验·注意」）；Take It All In 无 iTunes/网易云免费参考，与歌曲海(酷我源)文件节奏包络 0.991 确认同曲（混音版本差异，用户听感确认）。
 
 ## tools/ 严格找版工具
 
@@ -205,6 +273,9 @@ python3 lib/verify_recording.py "BLUE - Troye Sivan.mp3" "BLUE" "Troye Sivan" "0
 # 严格找版：先审库，再按清单重下错版/缺失
 python3 tools/audit_playlist.py playlist.json --music-dir /sdcard/Download/DSH-Go/music
 python3 tools/strict_fetch.py tracks.json --music-dir /sdcard/Download/DSH-Go/music
+
+# B 站备用渠道：单首下载（时长硬校验 + 320k 转码 + 标签 + 音量检测）
+bash lib/bilibili_fetch.sh "https://www.bilibili.com/video/av82156553" "Coming Down - KIDDO" 167 "KIDDO/GASHI" "Coming Down"
 ```
 
 ## 文件说明
@@ -214,6 +285,7 @@ python3 tools/strict_fetch.py tracks.json --music-dir /sdcard/Download/DSH-Go/mu
 | `lib/download_music.sh` | 单首下载脚本（搜索 → 取 play_id → 调用 /api/music → 下载音频） |
 | `lib/batch_download.sh` | 批量下载多首（歌曲之间 sleep 2 避免限速） |
 | `lib/verify_recording.py` | 波形校验单首文件是否官方录音（iTunes/网易云官方参考 + FFT 互相关） |
+| `lib/bilibili_fetch.sh` | B 站备用渠道单首下载：yt-dlp bestaudio → 时长硬校验 → 320k mp3 转码+标签 → 解码/音量检测 → 入库 |
 | `tools/audit_playlist.py` | 对照清单审计音乐库，找出错版/缺失/标签问题 |
 | `tools/strict_fetch.py` | 按清单严格找版下载：官方条目定位 + 时长/歌手/专辑硬校验 + 备份还原 |
 | `README.md` | 本说明：防盗链绕过、API 坑点、错版成因、找版方法与波形校验 |
