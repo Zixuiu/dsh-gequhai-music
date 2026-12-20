@@ -101,7 +101,7 @@ def probe(path: Path) -> tuple[float | None, int]:
         out = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
              "format=duration,bit_rate", "-of", "csv=p=0", str(path)],
-            capture_output=True, text=True).stdout.split()
+            capture_output=True, text=True).stdout.replace(",", " ").split()
         try:
             return float(out[0]), int(float(out[1]))
         except Exception:
