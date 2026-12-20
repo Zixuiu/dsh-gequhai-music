@@ -401,6 +401,11 @@ def verify_file(dest: Path, track: dict, tol_sec: float,
         return False, "无法探测时长（需要 ffprobe 或 mutagen）"
     if want and abs(got - want) > tol_sec:
         return False, f"时长不符 实得{got:.1f}s 基准{want}s (容差{tol_sec}s)"
+    # 全文件解码检测：防损坏/不完整下载（截断文件时长探测可能照常通过——2026-12-20 实测「晚风 - Copy」网易云下载缺帧混过时长校验）
+    r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(dest), "-f", "null", "-"],
+                       capture_output=True, text=True, timeout=300)
+    if r.stderr.strip():
+        return False, f"解码错误(文件损坏/不完整): {r.stderr.strip()[:80]}"
     tags = read_tags(dest)
     real_title = tags.get("title") or track["title"]
     real_artist = tags.get("artist") or ""
