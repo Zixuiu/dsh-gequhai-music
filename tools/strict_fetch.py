@@ -55,12 +55,17 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".aac", ".wav")
 
 # 衍生版本标记：候选标题/专辑里出现即拒收（清单标题本身要求的除外）
+# 2026-12-21 假版事故补充：「DJ LayE版」逃过旧 `DJ版` 字面匹配；「隐藏和声」版不是原曲
 DERIV = re.compile(
     r"伴奏|纯音乐|钢琴版|吉他版|instrumental|karaoke|卡啦|消音|空唱|免唱|"
-    r"铃声|加速版|慢速版|变速|remix|DJ版|Rap版|翻自|翻唱|翻奏|演奏|cover|"
+    r"铃声|加速版|慢速版|变速|remix|DJ.{0,8}版|Rap版|翻自|翻唱|翻奏|演奏|cover|"
     r"slowed|sped|nightcore|live|现场|抖音|bootleg|mashup|extended mix|"
     r"\binst\b|reprise|tribute|acoustic|acustica|卡拉|OK版|降调|升调|"
+    r"隐藏和声|和声版|试听|片段|"
     r"\d+(?:\.\d+)?\s*[倍xX]|\d+\.\d+x", re.I)
+
+# 码率下限：59kbps 的「凑热闹 (DJ LayE版)」类低质转码一律拒收（2026-12-21 事故）
+MIN_BITRATE = 64_000
 
 
 # ---------- 基础工具 ----------
@@ -78,6 +83,45 @@ def core(text: str) -> str:
     text = re.sub(r"\s*[\(\[（【][^\)\]）】]*[\)\]）】]\s*", " ", text or "")
     text = re.sub(r"\s+[-–—]\s*.*$", " ", text)
     return norm(text)
+
+
+# 英文虚词：拆词后剔除，避免 "as/it/was" 这类碎片造成误放行
+_STOP = {"the", "a", "an", "is", "it", "was", "of", "in", "on", "to", "and",
+         "my", "me", "i", "we", "you", "at", "be", "do", "go", "so", "up",
+         "us", "or", "no", "for", "with", "from", "as", "ah", "oh", "la", "ha"}
+
+
+def title_tokens(title: str) -> list[str]:
+    """清单标题拆成匹配 token：括号/竖线/分隔符里的内容各自成 token。
+    例：岔(暧昧|Some) → [岔, 暧昧, some]；跨语言曲名（썸/Some/暧昧）也能命中。"""
+    toks = []
+    for p in re.split(r"[\(\[（【|/、,，;；\s]+", title or ""):
+        p = re.sub(r"[\)\]）】]", "", p).strip()
+        if not p:
+            continue
+        n = norm(p)
+        if not n:
+            continue
+        if re.fullmatch(r"[a-z]+", n) and (len(n) < 2 or n in _STOP):
+            continue
+        toks.append(n)
+    return toks
+
+
+def title_tokens_ok(want_title: str, cand_text: str) -> bool:
+    """清单标题至少一个实质 token 须出现在候选文本里——防「同歌手不同歌」。
+    2026-12-21 事故：请求 Young 下回 Closer（歌手标签一样、时长基准缺失时全过）。"""
+    hay = norm(cand_text or "")
+    toks = title_tokens(want_title)
+    if not toks:
+        return True
+    return any(t in hay for t in toks)
+
+
+def safe_name(name: str) -> str:
+    """sdcard(FAT/exFAT) 禁止 ? * : " < > | 与控制字符。
+    2026-12-21 实测：文件名带 ? 导致入库 mv 失败（Is There Someone Else?）。"""
+    return re.sub(r'[?*:"<>/\\|\x00-\x1f]', "", name or "").strip() or "untitled"
 
 
 def dur_secs(text) -> float | None:
@@ -407,6 +451,8 @@ def verify_file(dest: Path, track: dict, tol_sec: float,
         return False, "无法探测时长（需要 ffprobe 或 mutagen）"
     if want and abs(got - want) > tol_sec:
         return False, f"时长不符 实得{got:.1f}s 基准{want}s (容差{tol_sec}s)"
+    if br and 0 < br < MIN_BITRATE:
+        return False, f"码率过低 {br // 1000}kbps (<{MIN_BITRATE // 1000}k)，疑似低质转码"
     # 全文件解码检测：防损坏/不完整下载（截断文件时长探测可能照常通过——2026-12-20 实测「晚风 - Copy」网易云下载缺帧混过时长校验）
     r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(dest), "-f", "null", "-"],
                        capture_output=True, text=True, timeout=300)
@@ -419,6 +465,8 @@ def verify_file(dest: Path, track: dict, tol_sec: float,
     ok, w = deriv_ok(track["title"], real_title)
     if not ok:
         return False, f"标签是衍生版({w}): {real_title!r}"
+    if real_title and not title_tokens_ok(track["title"], real_title + " " + real_album):
+        return False, f"标签标题与清单不符: {real_title!r}（防同歌手不同歌，2026-12-21 Young→Closer 事故）"
     if real_artist and not artist_ok(track["artist"].split("/")[0], real_artist, real_title):
         return False, f"标签歌手不符: {real_artist!r}"
     album = track.get("album", "")
@@ -429,8 +477,16 @@ def verify_file(dest: Path, track: dict, tol_sec: float,
 
 
 def fetch_track(track: dict, music_dir: Path, backup_dir: Path, gq: Gequhai,
-                tol_sec: float, allow_other_album: bool) -> dict:
-    outname = track["outname"]
+                tol_sec: float, allow_other_album: bool,
+                allow_missing_dur: bool = False) -> dict:
+    outname = safe_name(track["outname"])
+    # 硬规则（2026-12-21 假版事故）：没有已核实时长基准就不下载。
+    # 首批 44 首因 dur 缺省，同歌手错曲/整张专辑/43s 试听片段全部放行。
+    if not track.get("dur") and not allow_missing_dur:
+        err = ("缺少时长基准 dur——无基准不下载（先拿 iTunes/网易云官方时长再下）；"
+               "确认风险可加 --allow-missing-dur")
+        print(f"    [跳过] {err}", flush=True)
+        return {"outname": outname, "ok": False, "err": err}
     old = existing_file(music_dir, outname)
     old_md5 = md5(old) if old else None
     if old:
@@ -455,7 +511,13 @@ def fetch_track(track: dict, music_dir: Path, backup_dir: Path, gq: Gequhai,
         if not url or not download(url, "https://www.kuwo.cn/" if "kuwo" in url
                                    else "https://music.163.com/", dest):
             return False
-        ok, why = verify_file(dest, track, tol_sec, allow_other_album)
+        try:
+            ok, why = verify_file(dest, track, tol_sec, allow_other_album)
+        except Exception as exc:
+            # 2026-12-21 七里香事故：解码超时抛异常，30MB 坏文件留在库里没清理
+            print(f"    [异常清理] {src}: {str(exc)[:100]}", flush=True)
+            dest.unlink(missing_ok=True)
+            return False
         if not ok:
             print(f"    [拒收] {src} {cand_label}: {why}", flush=True)
             dest.unlink(missing_ok=True)
@@ -479,7 +541,10 @@ def fetch_track(track: dict, music_dir: Path, backup_dir: Path, gq: Gequhai,
     else:
         for kw in (track["title"], f"{track['artist'].split('/')[0]}"):
             for pid, t, a in gq.search(kw):
-                if artist_ok(track["artist"], a, t) and pid not in pids:
+                # 2026-12-21 事故：歌曲海候选原来只查歌手不查标题，
+                # 同歌手的另一首歌（Young→Closer）会被直接放行
+                if (artist_ok(track["artist"], a, t)
+                        and title_tokens_ok(track["title"], t) and pid not in pids):
                     pids.append(pid)
             if pids:
                 break
@@ -556,6 +621,8 @@ def main() -> int:
                     help="时长容差（绝对秒，默认 3）")
     ap.add_argument("--allow-other-album", action="store_true",
                     help="专辑不符时，若时长差≤2s 且歌手命中也放行（合辑兜底）")
+    ap.add_argument("--allow-missing-dur", action="store_true",
+                    help="允许无时长基准的条目下载（默认拒绝；2026-12-21 假版事故后新增）")
     args = ap.parse_args()
 
     tracks = json.loads(Path(args.tracks_json).read_text(encoding="utf-8"))
@@ -570,7 +637,8 @@ def main() -> int:
                   f"基准 {t['dur']}", flush=True)
             try:
                 r = fetch_track(t, music_dir, backup_dir, gq,
-                                args.tol_sec, args.allow_other_album)
+                                args.tol_sec, args.allow_other_album,
+                                args.allow_missing_dur)
             except Exception as exc:
                 r = {"outname": t.get("outname"), "ok": False, "err": str(exc)}
             results.append(r)
